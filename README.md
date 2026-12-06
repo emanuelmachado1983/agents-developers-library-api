@@ -51,7 +51,8 @@ library-api/
 
 ## Running it
 
-Requirements: Java 21, Maven 3.9+, Git, and Claude Code (`claude --version`).
+Requirements: Java 21, Maven 3.9+, Git, Claude Code (`claude --version`), and
+the GitHub CLI (`gh auth login`) for the coordinator to open pull requests.
 
 ```bash
 mvn clean verify        # compile + run all 164 tests (use "clean": see note below)
@@ -192,6 +193,12 @@ spring-dev implements ──► spring-tester tests against the spec
                                  │
                                  ▼
                  each agent commits its own work on the branch
+                                 │ tester + reviewer APPROVED
+                                 ▼
+              coordinator pushes the branch and opens a PR to main
+                                 │
+                                 ▼
+                       the human reviews and merges
 ```
 
 What happened on this project:
@@ -208,14 +215,29 @@ What happened on this project:
 
 ### Git workflow (from `CLAUDE.md`)
 
-- Nobody commits directly to `main`.
-- The coordinator creates a branch from `main` before delegating a task
-  (`feature/<name>` or `fix/<name>`); all agents work on that branch.
-- Agents never create, switch or delete branches. Before committing they check
-  `git branch --show-current` and stop if it is `main`.
+- Nobody commits or pushes directly to `main`.
+
+**Coordinator (main session)**
+
+- Before delegating a new task, it updates `main` and creates a branch from it:
+  `git checkout main && git pull && git checkout -b feature/<short-description>`.
+  All agents for that task work on that branch.
+- When **both spring-tester and spring-reviewer have APPROVED**, it:
+  1. pushes the branch: `git push -u origin <branch>`
+  2. opens a pull request to `main` with `gh pr create --base main`. The PR
+     description includes what was implemented, the test results, and the
+     reviewer's verdict, with any MINOR findings left open.
+- It never merges pull requests.
+
+**Subagents (spring-dev, spring-tester)**
+
+- Never create, switch or delete branches, and never push.
+- Before committing they check `git branch --show-current` and stop if it is
+  `main`.
 - Each agent commits its own folder, with its name in the message:
   `spring-dev: ...` for `src/main`, `spring-tester: ...` for `src/test`.
-- **Nobody pushes or merges except the human**, after reviewing.
+
+**The human** reviews the pull request and merges it.
 
 ---
 
@@ -243,8 +265,11 @@ Maximum 3 rounds. At the end, give me a summary of each round.
 Then ask for the findings you want fixed ("fix the minors"); the coordinator
 sends `src/main` fixes to spring-dev and test work to spring-tester.
 
-**Commit:** ask the coordinator to commit "the way CLAUDE.md explains". Then
-push the branch yourself and open a pull request.
+**Commit, push and open the PR:** ask the coordinator to commit "the way
+CLAUDE.md explains". Each agent commits its own work. Once the tester and the
+reviewer have both approved, the coordinator pushes the branch and opens a pull
+request to `main` (this needs the GitHub CLI, `gh`, logged in). You review the
+pull request and merge it.
 
 ### Experiment: does the tester really catch bugs?
 
