@@ -26,3 +26,4 @@ Spring Boot 3, Java 21, Maven, in-memory H2 database (nothing to install).
 ## Project agents
 - `spring-dev`: implements features. Only touches `src/main`.
 - `spring-tester`: writes and runs tests. Only touches `src/test`.
+- `spring-reviewer`: reviews code quality and security. Read-only, never modifies files.
