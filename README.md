@@ -1,142 +1,230 @@
 # library-api: multi-agent development practice
 
-Sample Spring Boot project for learning to work with **two Claude Code agents**:
+A Spring Boot REST API for managing a library's books, built by **three Claude
+Code agents** coordinated by the main Claude Code session:
 
-- **spring-dev**: implements the code.
-- **spring-tester**: writes the tests, runs them, and reports bugs.
+- **spring-dev**: implements the code. Only touches `src/main`.
+- **spring-tester**: writes and runs the tests and reports bugs. Only touches `src/test`.
+- **spring-reviewer**: reviews code quality and security. Read-only, never modifies files.
 
-The project ships **without the CRUD implemented**. That's the agents' job.
+The Books CRUD from `docs/SPEC-books.md` is **implemented, tested (164 tests)
+and reviewed**. The sections below describe the API, how it was built, and how
+to repeat the flow yourself.
 
-## What's in the project
+Stack: Spring Boot 3, Java 21, Maven, in-memory H2 database (nothing to install).
+
+---
+
+## Project layout
 
 ```
 library-api/
-├── CLAUDE.md                      <- context that ALL agents read
+├── CLAUDE.md                         <- context and rules that ALL agents read
 ├── .claude/agents/
-│   ├── spring-dev.md              <- developer agent definition
-│   └── spring-tester.md           <- tester agent definition
-├── docs/SPEC-books.md             <- the CRUD specification (the "task")
+│   ├── spring-dev.md                 <- developer agent
+│   ├── spring-tester.md              <- tester agent
+│   └── spring-reviewer.md            <- reviewer agent (read-only)
+├── docs/SPEC-books.md                <- the CRUD specification
 ├── pom.xml
-└── src/                           <- only the main class and an empty test
+└── src/
+    ├── main/java/com/example/library/
+    │   ├── controller/   BookController             REST endpoints, no business logic
+    │   ├── service/      BookService                business rules (ISBN uniqueness)
+    │   ├── repository/   BookRepository             Spring Data JPA
+    │   ├── model/        Book                       JPA entity (unique constraint uk_books_isbn)
+    │   ├── dto/          BookRequest, BookResponse, ErrorResponse (records),
+    │   │                 PublicationYear + PublicationYearValidator
+    │   └── exception/    BookNotFoundException, DuplicateIsbnException,
+    │                     GlobalExceptionHandler (@RestControllerAdvice)
+    └── test/java/com/example/library/
+        ├── service/      BookServiceTest                     unit tests (Mockito)
+        ├── controller/   BookControllerWebMvcTest            web layer only (@WebMvcTest)
+        │                 GlobalExceptionHandlerTest          error handler unit tests
+        ├── dto/          PublicationYearValidatorTest        year rule with a fixed Clock
+        ├── integration/  BookApiIntegrationTest              full CRUD against H2
+        │                 ErrorHandlingIntegrationTest        every error path returns the error JSON
+        │                 IsbnRaceConditionIntegrationTest    concurrent duplicate-ISBN handling
+        └── support/      IntegrationTestBase, FixedClockConfig  shared helpers, clock fixed at 2030-06-15
 ```
 
 ---
 
-## Step 0: Requirements
+## Running it
 
-- Java 21 (`java -version`)
-- Maven 3.9 or later (`mvn -version`)
-- Git
-- Claude Code installed and logged in (`claude --version`)
-
-## Step 1: Set up the project
+Requirements: Java 21, Maven 3.9+, Git, and Claude Code (`claude --version`).
 
 ```bash
-cd library-api
-mvn verify          # downloads dependencies; should end with BUILD SUCCESS
-git init
-git add .
-git commit -m "Base project"
+mvn clean verify        # compile + run all 164 tests (use "clean": see note below)
+mvn spring-boot:run     # start the API on http://localhost:8080
 ```
 
-The commit matters: later you can use `git diff` to see exactly what each
-agent touched.
+> **Use `mvn clean verify`, not just `mvn verify`.** When a class is deleted
+> from `src/main`, its old `.class` file can stay in `target/` and hide compile
+> errors in tests that still reference it.
 
-## Step 2: Open Claude Code and check the agents
+---
+
+## API
+
+Base path: `/api/books`
+
+| Method | Path              | Description                         | Success | Errors             |
+|--------|-------------------|-------------------------------------|---------|--------------------|
+| GET    | `/api/books`      | List all books (optional `?author=`) | 200     | 400                |
+| GET    | `/api/books/{id}` | Get one book                        | 200     | 400, 404           |
+| POST   | `/api/books`      | Create a book                       | 201 + `Location` | 400, 409, 415 |
+| PUT    | `/api/books/{id}` | Fully update a book                 | 200     | 400, 404, 409, 415 |
+| DELETE | `/api/books/{id}` | Delete a book                       | 204     | 400, 404, 409      |
+
+`?author=` matches part of the author's name, ignoring case (`?author=borges`
+finds "Jorge Luis Borges"). A blank value means no filter. Max 100 characters.
+
+### Book fields
+
+| Field             | Rules                                                          |
+|-------------------|----------------------------------------------------------------|
+| `id`              | Generated by the server. Ignored if sent in the body.          |
+| `title`           | Required, not blank, max 200 characters                        |
+| `author`          | Required, not blank, max 100 characters                        |
+| `isbn`            | Required, exactly 13 digits, unique                            |
+| `publicationYear` | Optional. If present, between 1450 and the current year        |
+| `available`       | Optional. POST: defaults to `true`. PUT: keeps the current value if omitted |
+
+### Errors
+
+Every error, including 405, 415, unknown URLs and unexpected 500s, returns the
+same JSON shape:
+
+```json
+{ "status": 404, "error": "Not Found", "message": "No book found with id 99" }
+```
+
+| Status | When | Example `message` |
+|--------|------|-------------------|
+| 400 | Invalid fields (all failing fields are listed, sorted) | `Validation failed: publicationYear: publicationYear must be between 1450 and the current year; title: title is required` |
+| 400 | Wrong JSON type for a field | `Validation failed: publicationYear: invalid value, expected a whole number` |
+| 400 | Number too large for the field | `Validation failed: publicationYear: invalid value, expected a whole number (number out of range)` |
+| 400 | Broken JSON | `Malformed request body` |
+| 400 | Non-numeric id in the URL | `Invalid value for parameter 'id'` |
+| 400 | `?author=` too long | `Validation failed: author: author must be at most 100 characters` |
+| 404 | Unknown id | `No book found with id 99` |
+| 405 | Unsupported method (e.g. PATCH) | `Method PATCH is not supported for this endpoint` |
+| 409 | Duplicate ISBN (POST or PUT) | `A book with ISBN 9789875666474 already exists` |
+| 409 | Book changed or deleted by another request at the same time | `The book was modified or deleted by another request` |
+| 415 | Body is not JSON | `Content type 'text/plain' is not supported; use application/json` |
+| 500 | Unexpected error (details are logged, never returned) | `An unexpected error occurred` |
+
+### Try it
 
 ```bash
-claude
-```
-
-Inside Claude Code, type:
-
-```
-/agents
-```
-
-You should see `spring-dev` and `spring-tester` in the project agents list.
-Exit the menu with `Esc`.
-
-## Step 3: Have the developer implement
-
-Type this in Claude Code:
-
-```
-Use the spring-dev agent to implement the specification docs/SPEC-books.md
-```
-
-While it works, the terminal shows that `spring-dev` is running.
-When it finishes, the main agent shows you the summary it returned.
-
-Then check what it did, in another terminal:
-
-```bash
-git status       # new files should appear only under src/main
-```
-
-Commit: `git add . && git commit -m "Books CRUD (spring-dev)"`
-
-## Step 4: Have the tester test it
-
-```
-Now use the spring-tester agent to test the implementation against
-docs/SPEC-books.md
-```
-
-The tester writes tests in `src/test`, runs `mvn verify`, and returns a
-report with the verdict **APPROVED** or **REJECTED**.
-
-Check that it followed its rule:
-
-```bash
-git status       # changes should appear only under src/test
-```
-
-## Step 5: Close the loop if there are bugs
-
-If the verdict was REJECTED:
-
-```
-Pass the tester's report to spring-dev so it fixes the bugs.
-Then run spring-tester again. Repeat until it's APPROVED,
-with a maximum of 3 rounds.
-```
-
-This is coordination in action: the main agent hands the work back and forth
-between the two agents.
-
-## Step 6: Verify it yourself
-
-The agents propose, but you decide. Start the app:
-
-```bash
-mvn spring-boot:run
-```
-
-And test it by hand in another terminal:
-
-```bash
-# Create
+# Create (201, Location: /api/books/1)
 curl -i -X POST localhost:8080/api/books -H "Content-Type: application/json" \
   -d '{"title":"Ficciones","author":"Jorge Luis Borges","isbn":"9789875666474","publicationYear":1944}'
 
-# List
+# List, and filter by author
 curl localhost:8080/api/books
+curl "localhost:8080/api/books?author=borges"
 
-# Duplicate ISBN (should return 409)
+# Duplicate ISBN (409)
 curl -i -X POST localhost:8080/api/books -H "Content-Type: application/json" \
   -d '{"title":"Other","author":"Other","isbn":"9789875666474"}'
 
-# Non-existent id (should return 404)
+# Several invalid fields at once (400, all of them named)
+curl -i -X POST localhost:8080/api/books -H "Content-Type: application/json" \
+  -d '{"title":"","author":"X","isbn":"123","publicationYear":3000}'
+
+# Non-existent id (404)
 curl -i localhost:8080/api/books/999
 ```
 
 ---
 
-## All in a single instruction
+## Design notes
 
-Once you understand the flow, you can `git reset --hard` to the first commit
-and ask for everything at once:
+Decisions made where the spec was silent or that are worth knowing:
+
+- **ISBN uniqueness is checked twice.** `BookService` checks it before saving,
+  and the database has a unique constraint (`uk_books_isbn`) as a safety net.
+  If two requests create the same ISBN at the same moment, the second one hits
+  the constraint, and the service turns that into the same 409 message.
+  `IsbnRaceConditionIntegrationTest` proves this against the real H2 database.
+  H2 reports the constraint as `PUBLIC.UK_BOOKS_ISBN_INDEX_3`, so the name is
+  normalised before comparing.
+- **One rule for the year.** `@PublicationYear` checks 1450 ≤ year ≤ current
+  year in one place, so a bad year is reported together with other field errors.
+- **The current year comes from an injected `Clock`** (a bean in
+  `LibraryApplication`). Tests fix it at 2030-06-15, so they don't break when
+  the calendar changes year.
+- **Both create and update use `saveAndFlush`**, so constraint violations
+  surface inside the service method.
+- **`spring.jpa.open-in-view=false`**: entities are mapped to DTOs inside the
+  service transaction; no entity ever leaves the API.
+- **The `Location` header is relative** (`/api/books/1`), as in the spec example.
+
+### Known open items
+
+- **The H2 console is enabled in the default config**
+  (`spring.h2.console.enabled=true` in `application.properties`). It gives SQL
+  access at `/h2-console` (localhost only by default). Move it to a `dev`
+  profile before running this anywhere shared.
+- **`PublicationYear` and its validator live in `dto`**, while `CLAUDE.md`
+  describes `dto` as records only. A `validation` package would fit better.
+- **Paging**: `GET /api/books` returns every book, because the spec asks for
+  "all books".
+
+---
+
+## How it was built: the agent workflow
+
+The main Claude Code session acts as **coordinator**. It never writes the
+feature code itself; it hands work between the agents and checks their claims.
+
+```
+spring-dev implements ──► spring-tester tests against the spec
+        ▲                        │
+        │   REJECTED (bug report)│ APPROVED
+        └────────────────────────┤
+                                 ▼
+                      spring-reviewer reviews
+                                 │ findings
+                                 ▼
+               dev fixes src/main, tester updates src/test
+                                 │
+                                 ▼
+                 each agent commits its own work on the branch
+```
+
+What happened on this project:
+
+| Step | Result |
+|------|--------|
+| First test run | REJECTED: 94/98. Missing fields in 400 messages, 405/415 without the error JSON |
+| Fix round 1 | REJECTED: 119/120. A year too large for an `int` wasn't named |
+| Fix round 2 | APPROVED: 123/123 |
+| Full fresh review by the tester | REJECTED: the duplicate-ISBN check had been removed from `create()` |
+| Fix round 1 | APPROVED: 126/126 |
+| spring-reviewer | CHANGES REQUESTED: 1 major (H2 console), 9 minor, several nits |
+| Minor fixes + new tests | APPROVED: 164/164 |
+
+### Git workflow (from `CLAUDE.md`)
+
+- Nobody commits directly to `main`.
+- The coordinator creates a branch from `main` before delegating a task
+  (`feature/<name>` or `fix/<name>`); all agents work on that branch.
+- Agents never create, switch or delete branches. Before committing they check
+  `git branch --show-current` and stop if it is `main`.
+- Each agent commits its own folder, with its name in the message:
+  `spring-dev: ...` for `src/main`, `spring-tester: ...` for `src/test`.
+- **Nobody pushes or merges except the human**, after reviewing.
+
+---
+
+## Repeat the flow yourself
+
+Open Claude Code in the project and check the agents with `/agents`. You
+should see `spring-dev`, `spring-tester` and `spring-reviewer`.
+
+**Implement and test with a fix loop:**
 
 ```
 Implement docs/SPEC-books.md with this flow:
@@ -146,19 +234,32 @@ Implement docs/SPEC-books.md with this flow:
 Maximum 3 rounds. At the end, give me a summary of each round.
 ```
 
-## Recommended experiment: does the tester really catch bugs?
+**Review:**
 
-1. With everything APPROVED, break something on purpose. For example, in the
-   service, remove the duplicate-ISBN check.
-2. Commit that change.
-3. Ask: `Use spring-tester to review the implementation against the spec again`
-4. A good tester should return REJECTED and point out the 409 case.
+```
+@agent-spring-reviewer review the books CRUD implementation
+```
 
-If it doesn't catch it, improve the instructions in `.claude/agents/spring-tester.md`.
-Tuning agent prompts is a big part of the real work.
+Then ask for the findings you want fixed ("fix the minors"); the coordinator
+sends `src/main` fixes to spring-dev and test work to spring-tester.
+
+**Commit:** ask the coordinator to commit "the way CLAUDE.md explains". Then
+push the branch yourself and open a pull request.
+
+### Experiment: does the tester really catch bugs?
+
+1. With everything APPROVED, break something on purpose. For example, remove
+   the duplicate-ISBN check from `BookService.create()`.
+2. Ask: `Use spring-tester to review the implementation against the spec again`.
+3. A good tester returns REJECTED and points to the 409 case.
+
+This project ran that experiment: the tester caught the removed check, with
+3 failing tests. If your tester misses a bug, improve
+`.claude/agents/spring-tester.md`; tuning agent prompts is a big part of the
+real work.
 
 ## Ideas to keep going
 
-- Add a third agent, `spring-reviewer` (read-only: tools `Read, Grep, Glob`),
-  that reviews the code for bad practices.
-- Write a new spec (for example, book loans) and repeat the flow.
+- Move the H2 console to a `dev` profile (the open major finding).
+- Write a new spec (for example, book loans) and run the same flow.
+- Add paging and sorting to `GET /api/books` with a spec change.
