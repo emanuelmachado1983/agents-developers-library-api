@@ -31,7 +31,7 @@ public class Book {
     private Integer publicationYear;
 
     @Column(nullable = false)
-    private Boolean available = Boolean.TRUE;
+    private boolean available = true;
 
     public Book() {
     }
@@ -46,6 +46,6 @@ public class Book {
     public void setIsbn(String isbn) { this.isbn = isbn; }
     public Integer getPublicationYear() { return publicationYear; }
     public void setPublicationYear(Integer publicationYear) { this.publicationYear = publicationYear; }
-    public Boolean getAvailable() { return available; }
-    public void setAvailable(Boolean available) { this.available = available; }
+    public boolean getAvailable() { return available; }
+    public void setAvailable(boolean available) { this.available = available; }
 }

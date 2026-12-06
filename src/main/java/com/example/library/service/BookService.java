@@ -4,20 +4,21 @@ import com.example.library.dto.BookRequest;
 import com.example.library.dto.BookResponse;
 import com.example.library.exception.BookNotFoundException;
 import com.example.library.exception.DuplicateIsbnException;
-import com.example.library.exception.InvalidBookException;
 import com.example.library.model.Book;
 import com.example.library.repository.BookRepository;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.Year;
 import java.util.List;
 
+/**
+ * Field-level rules (including the publication-year range) are enforced by bean validation
+ * on {@link BookRequest}; this service enforces the business rules (existence, ISBN uniqueness).
+ */
 @Service
 @Transactional(readOnly = true)
 public class BookService {
-
-    private static final int MIN_PUBLICATION_YEAR = 1450;
 
     private final BookRepository bookRepository;
 
@@ -38,20 +39,18 @@ public class BookService {
 
     @Transactional
     public BookResponse create(BookRequest request) {
-        validatePublicationYear(request.publicationYear());
         if (bookRepository.existsByIsbn(request.isbn())) {
             throw new DuplicateIsbnException(request.isbn());
         }
         Book book = new Book();
         apply(book, request);
-        book.setAvailable(request.available() != null ? request.available() : Boolean.TRUE);
-        return BookResponse.from(bookRepository.save(book));
+        book.setAvailable(request.available() == null || request.available());
+        return BookResponse.from(saveAndFlush(book, request.isbn()));
     }
 
     @Transactional
     public BookResponse update(Long id, BookRequest request) {
         Book book = getBook(id);
-        validatePublicationYear(request.publicationYear());
         if (bookRepository.existsByIsbnAndIdNot(request.isbn(), id)) {
             throw new DuplicateIsbnException(request.isbn());
         }
@@ -59,7 +58,7 @@ public class BookService {
         if (request.available() != null) {
             book.setAvailable(request.available());
         }
-        return BookResponse.from(bookRepository.saveAndFlush(book));
+        return BookResponse.from(saveAndFlush(book, request.isbn()));
     }
 
     @Transactional
@@ -72,21 +71,25 @@ public class BookService {
         return bookRepository.findById(id).orElseThrow(() -> new BookNotFoundException(id));
     }
 
+    /**
+     * Flushes immediately so constraint violations surface here. If another request inserted the
+     * same ISBN between the pre-check and the flush, report it exactly like the pre-check does.
+     */
+    private Book saveAndFlush(Book book, String isbn) {
+        try {
+            return bookRepository.saveAndFlush(book);
+        } catch (DataIntegrityViolationException ex) {
+            if (DuplicateIsbnException.isIsbnUniqueViolation(ex)) {
+                throw new DuplicateIsbnException(isbn, ex);
+            }
+            throw ex;
+        }
+    }
+
     private void apply(Book book, BookRequest request) {
         book.setTitle(request.title());
         book.setAuthor(request.author());
         book.setIsbn(request.isbn());
         book.setPublicationYear(request.publicationYear());
-    }
-
-    private void validatePublicationYear(Integer year) {
-        if (year == null) {
-            return;
-        }
-        int currentYear = Year.now().getValue();
-        if (year < MIN_PUBLICATION_YEAR || year > currentYear) {
-            throw new InvalidBookException("Validation failed: publicationYear: publicationYear must be between "
-                    + MIN_PUBLICATION_YEAR + " and " + currentYear);
-        }
     }
 }

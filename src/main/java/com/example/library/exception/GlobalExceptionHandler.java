@@ -1,13 +1,16 @@
 package com.example.library.exception;
 
 import com.example.library.dto.ErrorResponse;
-import com.example.library.model.Book;
 import com.fasterxml.jackson.core.exc.InputCoercionException;
 import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import jakarta.validation.ConstraintViolation;
+import jakarta.validation.ConstraintViolationException;
+import org.springframework.context.MessageSourceResolvable;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ResponseEntity;
@@ -17,9 +20,9 @@ import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.HandlerMethodValidationException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
-import java.util.Locale;
 import java.util.stream.Collectors;
 
 @RestControllerAdvice
@@ -37,19 +40,44 @@ public class GlobalExceptionHandler {
         return build(HttpStatus.CONFLICT, ex.getMessage());
     }
 
+    /**
+     * Fallback for constraint violations that were not translated by the service. BookService already
+     * turns an ISBN unique-constraint race into a DuplicateIsbnException (with the ISBN in the message);
+     * here the ISBN value is not available, so the message uses "that ISBN" in its place.
+     */
     @ExceptionHandler(DataIntegrityViolationException.class)
     public ResponseEntity<ErrorResponse> handleDataIntegrity(DataIntegrityViolationException ex) {
-        String detail = String.valueOf(ex.getMostSpecificCause().getMessage()).toLowerCase(Locale.ROOT);
-        if (detail.contains(Book.ISBN_UNIQUE_CONSTRAINT)) {
+        if (DuplicateIsbnException.isIsbnUniqueViolation(ex)) {
             return build(HttpStatus.CONFLICT, "A book with that ISBN already exists");
         }
         log.warn("Data integrity violation", ex);
         return build(HttpStatus.CONFLICT, "The request conflicts with existing data");
     }
 
-    @ExceptionHandler(InvalidBookException.class)
-    public ResponseEntity<ErrorResponse> handleInvalidBook(InvalidBookException ex) {
-        return build(HttpStatus.BAD_REQUEST, ex.getMessage());
+    @ExceptionHandler(OptimisticLockingFailureException.class)
+    public ResponseEntity<ErrorResponse> handleOptimisticLock(OptimisticLockingFailureException ex) {
+        return build(HttpStatus.CONFLICT, "The book was modified or deleted by another request");
+    }
+
+    /** Method-level validation of request parameters, e.g. {@code ?author=} longer than 100 characters. */
+    @ExceptionHandler(HandlerMethodValidationException.class)
+    public ResponseEntity<ErrorResponse> handleMethodValidation(HandlerMethodValidationException ex) {
+        String message = ex.getParameterValidationResults().stream()
+                .flatMap(result -> result.getResolvableErrors().stream()
+                        .map(MessageSourceResolvable::getDefaultMessage)
+                        .map(msg -> result.getMethodParameter().getParameterName() + ": " + msg))
+                .sorted()
+                .collect(Collectors.joining("; "));
+        return build(HttpStatus.BAD_REQUEST, "Validation failed: " + message);
+    }
+
+    @ExceptionHandler(ConstraintViolationException.class)
+    public ResponseEntity<ErrorResponse> handleConstraintViolation(ConstraintViolationException ex) {
+        String message = ex.getConstraintViolations().stream()
+                .map(GlobalExceptionHandler::describeViolation)
+                .sorted()
+                .collect(Collectors.joining("; "));
+        return build(HttpStatus.BAD_REQUEST, "Validation failed: " + message);
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
@@ -118,12 +146,19 @@ public class GlobalExceptionHandler {
         return "invalid value";
     }
 
+    /** "list.author" (method.param) -> "author". */
+    private static String describeViolation(ConstraintViolation<?> violation) {
+        String path = violation.getPropertyPath().toString();
+        String field = path.substring(path.lastIndexOf('.') + 1);
+        return field + ": " + violation.getMessage();
+    }
+
     private static String describe(String typeName) {
         return switch (typeName) {
             case "Integer", "int", "Long", "long" -> "a whole number";
             case "Boolean", "boolean" -> "true or false";
             case "String" -> "a string";
-            default -> typeName;
+            default -> "a valid value";
         };
     }
 
