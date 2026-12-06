@@ -35,8 +35,7 @@ public class BookService {
 
     public BookResponse findById(Long id) {
         return BookResponse.from(getBook(id));
-
-       }
+    }
 
     @Transactional
     public BookResponse create(BookRequest request) {
