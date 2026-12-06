@@ -1,72 +1,18 @@
 package com.example.library.integration;
 
-import com.example.library.repository.BookRepository;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import org.junit.jupiter.api.BeforeEach;
+import com.example.library.support.IntegrationTestBase;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
-import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
-
-import java.time.Year;
-import java.util.Set;
-import java.util.TreeSet;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-/** Error-contract tests added after fix round 1 (CLAUDE.md: errors are {"status","error","message"}). */
-@SpringBootTest
-@AutoConfigureMockMvc
-class ErrorHandlingIntegrationTest {
-
-    private static final String ISBN = "9789875666474";
-    private static final String ISBN2 = "9780307474728";
-
-    @Autowired
-    private MockMvc mvc;
-
-    @Autowired
-    private ObjectMapper mapper;
-
-    @Autowired
-    private BookRepository repository;
-
-    @BeforeEach
-    void cleanDb() {
-        repository.deleteAll();
-    }
-
-    private MvcResult postRaw(String json) throws Exception {
-        return mvc.perform(post("/api/books").contentType(MediaType.APPLICATION_JSON).content(json)).andReturn();
-    }
-
-    private long create(String isbn) throws Exception {
-        MvcResult r = postRaw("{\"title\":\"T\",\"author\":\"A\",\"isbn\":\"" + isbn + "\"}");
-        assertThat(r.getResponse().getStatus()).isEqualTo(201);
-        return mapper.readTree(r.getResponse().getContentAsString()).get("id").asLong();
-    }
-
-    private String assertErrorShape(MvcResult result, int status, String error) throws Exception {
-        assertThat(result.getResponse().getStatus()).isEqualTo(status);
-        assertThat(result.getResponse().getContentType()).as("content type").contains("application/json");
-        JsonNode json = mapper.readTree(result.getResponse().getContentAsString());
-        Set<String> keys = new TreeSet<>();
-        json.fieldNames().forEachRemaining(keys::add);
-        assertThat(keys).containsExactlyInAnyOrder("status", "error", "message");
-        assertThat(json.get("status").asInt()).isEqualTo(status);
-        assertThat(json.get("error").asText()).isEqualTo(error);
-        assertThat(json.get("message").asText()).isNotBlank();
-        return json.get("message").asText();
-    }
+/** Error-contract tests (CLAUDE.md: errors are {"status","error","message"}). */
+class ErrorHandlingIntegrationTest extends IntegrationTestBase {
 
     // ---------- unknown URL -> 404, not 500 ----------
 
@@ -82,9 +28,8 @@ class ErrorHandlingIntegrationTest {
     }
 
     @Test
-    void rootUrl_isNot500() throws Exception {
-        MvcResult r = mvc.perform(get("/")).andReturn();
-        assertThat(r.getResponse().getStatus()).isLessThan(500);
+    void rootUrl_returns404ErrorJson() throws Exception {
+        assertErrorShape(mvc.perform(get("/")).andReturn(), 404, "Not Found");
     }
 
     // ---------- 405 / 415 ----------
@@ -114,16 +59,14 @@ class ErrorHandlingIntegrationTest {
         String msg = assertErrorShape(postRaw(
                 "{\"title\":\"T\",\"author\":\"A\",\"isbn\":\"" + ISBN + "\",\"available\":\"yes\"}"),
                 400, "Bad Request");
-        assertThat(msg).contains("available");
+        assertThat(msg).isEqualTo("Validation failed: available: invalid value, expected true or false");
         assertThat(repository.count()).isZero();
     }
 
     @Test
     void availableWrongTypeOnPut_namesField() throws Exception {
         long id = create(ISBN);
-        MvcResult r = mvc.perform(put("/api/books/" + id).contentType(MediaType.APPLICATION_JSON)
-                .content("{\"title\":\"T\",\"author\":\"A\",\"isbn\":\"" + ISBN + "\",\"available\":\"maybe\"}"))
-                .andReturn();
+        MvcResult r = putRaw(id, "{\"title\":\"T\",\"author\":\"A\",\"isbn\":\"" + ISBN + "\",\"available\":\"maybe\"}");
         assertThat(assertErrorShape(r, 400, "Bad Request")).contains("available");
     }
 
@@ -139,12 +82,11 @@ class ErrorHandlingIntegrationTest {
         String msg = assertErrorShape(postRaw(
                 "{\"title\":\"T\",\"author\":\"A\",\"isbn\":\"" + ISBN + "\",\"publicationYear\":\"abc\"}"),
                 400, "Bad Request");
-        assertThat(msg).contains("publicationYear");
+        assertThat(msg).isEqualTo("Validation failed: publicationYear: invalid value, expected a whole number");
     }
 
     @Test
     void yearOutOfIntRange_namesField() throws Exception {
-        // Spec: "For 400 errors, message states which fields failed."
         String msg = assertErrorShape(postRaw(
                 "{\"title\":\"T\",\"author\":\"A\",\"isbn\":\"" + ISBN + "\",\"publicationYear\":99999999999}"),
                 400, "Bad Request");
@@ -163,9 +105,8 @@ class ErrorHandlingIntegrationTest {
     @Test
     void yearOverflowOnPut_namesFieldAndLeavesBookUnchanged() throws Exception {
         long id = create(ISBN);
-        MvcResult r = mvc.perform(put("/api/books/" + id).contentType(MediaType.APPLICATION_JSON)
-                .content("{\"title\":\"Changed\",\"author\":\"A\",\"isbn\":\"" + ISBN
-                        + "\",\"publicationYear\":99999999999}")).andReturn();
+        MvcResult r = putRaw(id, "{\"title\":\"Changed\",\"author\":\"A\",\"isbn\":\"" + ISBN
+                + "\",\"publicationYear\":99999999999}");
         assertThat(assertErrorShape(r, 400, "Bad Request")).contains("publicationYear");
         assertThat(repository.findById(id)).get().extracting(b -> b.getTitle()).isEqualTo("T");
     }
@@ -180,7 +121,8 @@ class ErrorHandlingIntegrationTest {
 
     @Test
     void malformedJson_returns400ErrorJson() throws Exception {
-        assertErrorShape(postRaw("{\"title\": \"T\", "), 400, "Bad Request");
+        assertThat(assertErrorShape(postRaw("{\"title\": \"T\", "), 400, "Bad Request"))
+                .isEqualTo("Malformed request body");
     }
 
     @Test
@@ -191,40 +133,51 @@ class ErrorHandlingIntegrationTest {
     @Test
     void malformedJsonOnPut_returns400ErrorJson() throws Exception {
         long id = create(ISBN);
-        assertErrorShape(mvc.perform(put("/api/books/" + id).contentType(MediaType.APPLICATION_JSON)
-                .content("not json")).andReturn(), 400, "Bad Request");
+        assertErrorShape(putRaw(id, "not json"), 400, "Bad Request");
     }
 
-    // ---------- new @NotFutureYear constraint ----------
+    // ---------- @PublicationYear (fixed clock: CURRENT_YEAR = 2030) ----------
 
     @Test
     void futureYearWithOtherErrors_allFieldsListed() throws Exception {
-        int next = Year.now().getValue() + 1;
         String msg = assertErrorShape(postRaw(
-                "{\"title\":\"\",\"author\":\"\",\"isbn\":\"1\",\"publicationYear\":" + next + "}"),
+                "{\"title\":\"\",\"author\":\"\",\"isbn\":\"1\",\"publicationYear\":" + (CURRENT_YEAR + 1) + "}"),
                 400, "Bad Request");
         assertThat(msg).contains("title", "author", "isbn", "publicationYear");
     }
 
     @Test
-    void currentYear_stillAccepted() throws Exception {
+    void currentYearFromClock_isAccepted() throws Exception {
         MvcResult r = postRaw("{\"title\":\"T\",\"author\":\"A\",\"isbn\":\"" + ISBN
-                + "\",\"publicationYear\":" + Year.now().getValue() + "}");
+                + "\",\"publicationYear\":" + CURRENT_YEAR + "}");
         assertThat(r.getResponse().getStatus()).isEqualTo(201);
+    }
+
+    @Test
+    void futureYear_exactMessage() throws Exception {
+        String msg = assertErrorShape(postRaw("{\"title\":\"T\",\"author\":\"A\",\"isbn\":\"" + ISBN
+                + "\",\"publicationYear\":" + (CURRENT_YEAR + 1) + "}"), 400, "Bad Request");
+        assertThat(msg).isEqualTo(
+                "Validation failed: publicationYear: publicationYear must be between 1450 and the current year");
+    }
+
+    @Test
+    void year1449_exactMessage() throws Exception {
+        String msg = assertErrorShape(postRaw("{\"title\":\"T\",\"author\":\"A\",\"isbn\":\"" + ISBN
+                + "\",\"publicationYear\":1449}"), 400, "Bad Request");
+        assertThat(msg).isEqualTo(
+                "Validation failed: publicationYear: publicationYear must be between 1450 and the current year");
     }
 
     @Test
     void futureYearOnPut_listedWithOtherErrors() throws Exception {
         long id = create(ISBN);
-        MvcResult r = mvc.perform(put("/api/books/" + id).contentType(MediaType.APPLICATION_JSON)
-                .content("{\"title\":\"\",\"author\":\"A\",\"isbn\":\"" + ISBN + "\",\"publicationYear\":"
-                        + (Year.now().getValue() + 1) + "}")).andReturn();
+        MvcResult r = putRaw(id, "{\"title\":\"\",\"author\":\"A\",\"isbn\":\"" + ISBN + "\",\"publicationYear\":"
+                + (CURRENT_YEAR + 1) + "}");
         assertThat(assertErrorShape(r, 400, "Bad Request")).contains("title", "publicationYear");
     }
 
     // ---------- duplicate ISBN message (create / update) ----------
-    // The spec defines only the 409 status, not the wording; we pin the implemented message,
-    // which must identify the ISBN conflict.
 
     @Test
     void duplicateIsbnOnCreate_returns409WithIsbnMessage() throws Exception {
@@ -239,9 +192,8 @@ class ErrorHandlingIntegrationTest {
     void duplicateIsbnOnUpdate_returns409WithIsbnMessage() throws Exception {
         create(ISBN);
         long other = create(ISBN2);
-        MvcResult r = mvc.perform(put("/api/books/" + other).contentType(MediaType.APPLICATION_JSON)
-                .content("{\"title\":\"X\",\"author\":\"Y\",\"isbn\":\"" + ISBN + "\"}")).andReturn();
-        String msg = assertErrorShape(r, 409, "Conflict");
+        String msg = assertErrorShape(putRaw(other, "{\"title\":\"X\",\"author\":\"Y\",\"isbn\":\"" + ISBN + "\"}"),
+                409, "Conflict");
         assertThat(msg).isEqualTo("A book with ISBN " + ISBN + " already exists");
     }
 }

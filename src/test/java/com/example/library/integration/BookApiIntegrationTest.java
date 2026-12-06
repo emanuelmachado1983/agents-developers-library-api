@@ -1,24 +1,15 @@
 package com.example.library.integration;
 
-import com.example.library.repository.BookRepository;
+import com.example.library.support.IntegrationTestBase;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
-import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
-import org.springframework.test.web.servlet.ResultActions;
 
-import java.time.Year;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -37,82 +28,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest
-@AutoConfigureMockMvc
-class BookApiIntegrationTest {
-
-    private static final String ISBN = "9789875666474";
-    private static final String ISBN2 = "9780307474728";
-    private static final int CURRENT_YEAR = Year.now().getValue();
-
-    @Autowired
-    private MockMvc mvc;
-
-    @Autowired
-    private ObjectMapper mapper;
-
-    @Autowired
-    private BookRepository repository;
-
-    @BeforeEach
-    void cleanDb() {
-        repository.deleteAll();
-    }
-
-    // ---------------- helpers ----------------
-
-    private Map<String, Object> body(String title, String author, String isbn, Object year) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("title", title);
-        m.put("author", author);
-        m.put("isbn", isbn);
-        if (year != null) {
-            m.put("publicationYear", year);
-        }
-        return m;
-    }
-
-    private Map<String, Object> valid() {
-        return body("Ficciones", "Jorge Luis Borges", ISBN, 1944);
-    }
-
-    private ResultActions postJson(Object payload) throws Exception {
-        return mvc.perform(post("/api/books").contentType(MediaType.APPLICATION_JSON)
-                .content(mapper.writeValueAsString(payload)));
-    }
-
-    private ResultActions putJson(long id, Object payload) throws Exception {
-        return mvc.perform(put("/api/books/" + id).contentType(MediaType.APPLICATION_JSON)
-                .content(mapper.writeValueAsString(payload)));
-    }
-
-    private long create(Map<String, Object> payload) throws Exception {
-        MvcResult r = postJson(payload).andExpect(status().isCreated()).andReturn();
-        return mapper.readTree(r.getResponse().getContentAsString()).get("id").asLong();
-    }
-
-    private long createBook(String title, String author, String isbn) throws Exception {
-        return create(body(title, author, isbn, null));
-    }
-
-    /** Asserts the CLAUDE.md error contract: exactly {status, error, message}. */
-    private void assertErrorShape(MvcResult result, int status, String error) throws Exception {
-        assertThat(result.getResponse().getStatus()).isEqualTo(status);
-        assertThat(result.getResponse().getContentType()).as("error content type").contains("application/json");
-        String content = result.getResponse().getContentAsString();
-        assertThat(content).as("error body").isNotBlank();
-        JsonNode json = mapper.readTree(content);
-        Set<String> keys = new TreeSet<>();
-        json.fieldNames().forEachRemaining(keys::add);
-        assertThat(keys).containsExactlyInAnyOrder("status", "error", "message");
-        assertThat(json.get("status").asInt()).isEqualTo(status);
-        assertThat(json.get("error").asText()).isEqualTo(error);
-        assertThat(json.get("message").asText()).isNotBlank();
-    }
-
-    private String message(MvcResult r) throws Exception {
-        return mapper.readTree(r.getResponse().getContentAsString()).get("message").asText();
-    }
+/** Spec-driven CRUD tests against H2. "Now" is pinned by FixedClockConfig (CURRENT_YEAR = 2030). */
+class BookApiIntegrationTest extends IntegrationTestBase {
 
     // ================= POST =================
 
@@ -387,7 +304,7 @@ class BookApiIntegrationTest {
         @Test
         void authorFilter_partialAndCaseInsensitive() throws Exception {
             createBook("Ficciones", "Jorge Luis Borges", ISBN);
-            createBook("El Aleph", "Jorge Luis BORGES", "9789875666481");
+            createBook("El Aleph", "Jorge Luis BORGES", ISBN3);
             createBook("Rayuela", "Julio Cortazar", ISBN2);
             mvc.perform(get("/api/books").param("author", "borges"))
                     .andExpect(status().isOk())
@@ -414,6 +331,22 @@ class BookApiIntegrationTest {
             createBook("Ficciones", "Jorge Luis Borges", ISBN);
             createBook("Rayuela", "Julio Cortazar", ISBN2);
             mvc.perform(get("/api/books").param("author", "")).andExpect(jsonPath("$", hasSize(2)));
+        }
+
+        @Test
+        void authorFilter_100Chars_returns200() throws Exception {
+            String author = "b".repeat(100);
+            createBook("Long", author, ISBN);
+            mvc.perform(get("/api/books").param("author", author))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$", hasSize(1)));
+        }
+
+        @Test
+        void authorFilter_101Chars_returns400NamingAuthor() throws Exception {
+            MvcResult r = mvc.perform(get("/api/books").param("author", "b".repeat(101))).andReturn();
+            assertThat(assertErrorShape(r, 400, "Bad Request"))
+                    .isEqualTo("Validation failed: author: author must be at most 100 characters");
         }
 
         @Test
@@ -522,6 +455,41 @@ class BookApiIntegrationTest {
         }
 
         @Test
+        void changeIsbnToNewUnusedValue_whileOtherBooksExist_returns200() throws Exception {
+            long id = create(valid());
+            createBook("Rayuela", "Julio Cortazar", ISBN2);
+            putJson(id, body("Ficciones", "Jorge Luis Borges", ISBN3, 1944))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.isbn").value(ISBN3));
+            mvc.perform(get("/api/books/" + id)).andExpect(jsonPath("$.isbn").value(ISBN3));
+            assertThat(repository.count()).isEqualTo(2);
+        }
+
+        @Test
+        void nonNumericId_returns400Json() throws Exception {
+            MvcResult r = mvc.perform(put("/api/books/abc").contentType(MediaType.APPLICATION_JSON)
+                    .content(mapper.writeValueAsString(valid()))).andReturn();
+            assertThat(assertErrorShape(r, 400, "Bad Request")).contains("id");
+        }
+
+        @Test
+        void emptyBody_returns400Json() throws Exception {
+            long id = create(valid());
+            assertErrorShape(putRaw(id, ""), 400, "Bad Request");
+            mvc.perform(get("/api/books/" + id)).andExpect(jsonPath("$.title").value("Ficciones"));
+        }
+
+        @Test
+        void currentYearFromClock_isAccepted_andNextYearRejected() throws Exception {
+            long id = create(valid());
+            putJson(id, body("Ficciones", "Borges", ISBN, CURRENT_YEAR)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.publicationYear").value(CURRENT_YEAR));
+            assertThat(assertErrorShape(putJson(id, body("Ficciones", "Borges", ISBN, CURRENT_YEAR + 1)).andReturn(),
+                    400, "Bad Request"))
+                    .isEqualTo("Validation failed: publicationYear: publicationYear must be between 1450 and the current year");
+        }
+
+        @Test
         void otherBooksUnaffectedByUpdate() throws Exception {
             long a = create(valid());
             long b = createBook("Rayuela", "Julio Cortazar", ISBN2);
@@ -591,6 +559,12 @@ class BookApiIntegrationTest {
             MvcResult r = mvc.perform(delete("/api/books/99")).andReturn();
             assertErrorShape(r, 404, "Not Found");
             assertThat(message(r)).isEqualTo("No book found with id 99");
+        }
+
+        @Test
+        void nonNumericId_returns400Json() throws Exception {
+            MvcResult r = mvc.perform(delete("/api/books/abc")).andReturn();
+            assertThat(assertErrorShape(r, 400, "Bad Request")).contains("id");
         }
 
         @Test

@@ -4,17 +4,21 @@ import com.example.library.dto.BookRequest;
 import com.example.library.dto.BookResponse;
 import com.example.library.exception.BookNotFoundException;
 import com.example.library.exception.DuplicateIsbnException;
-import com.example.library.exception.InvalidBookException;
 import com.example.library.model.Book;
 import com.example.library.repository.BookRepository;
+import org.hibernate.exception.ConstraintViolationException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DataIntegrityViolationException;
 
-import java.time.Year;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Optional;
 
@@ -25,6 +29,10 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+/**
+ * Business rules of BookService. Field rules (including the publication-year range) live in bean
+ * validation and are covered by PublicationYearValidatorTest and the HTTP-level tests.
+ */
 @ExtendWith(MockitoExtension.class)
 class BookServiceTest {
 
@@ -36,7 +44,7 @@ class BookServiceTest {
     @InjectMocks
     private BookService service;
 
-    private static Book book(Long id, String isbn, Boolean available) {
+    private static Book book(Long id, String isbn, boolean available) {
         Book b = new Book();
         b.setId(id);
         b.setTitle("Ficciones");
@@ -49,6 +57,15 @@ class BookServiceTest {
 
     private static BookRequest request(String isbn, Integer year, Boolean available) {
         return new BookRequest("Ficciones", "Jorge Luis Borges", isbn, year, available);
+    }
+
+    private static DataIntegrityViolationException dbViolation(String constraintName) {
+        return new DataIntegrityViolationException("could not execute statement",
+                new ConstraintViolationException("violation", new SQLException("x"), constraintName));
+    }
+
+    private void saveAndFlushEchoes() {
+        when(repository.saveAndFlush(any(Book.class))).thenAnswer(inv -> inv.getArgument(0));
     }
 
     // ---------- findAll ----------
@@ -80,8 +97,7 @@ class BookServiceTest {
     void findById_existing_returnsDto() {
         when(repository.findById(1L)).thenReturn(Optional.of(book(1L, ISBN, true)));
         BookResponse r = service.findById(1L);
-        assertThat(r.id()).isEqualTo(1L);
-        assertThat(r.isbn()).isEqualTo(ISBN);
+        assertThat(r).isEqualTo(new BookResponse(1L, "Ficciones", "Jorge Luis Borges", ISBN, 1944, true));
     }
 
     @Test
@@ -96,7 +112,7 @@ class BookServiceTest {
 
     @Test
     void create_withoutAvailable_defaultsToTrue() {
-        when(repository.save(any(Book.class))).thenAnswer(inv -> {
+        when(repository.saveAndFlush(any(Book.class))).thenAnswer(inv -> {
             Book b = inv.getArgument(0);
             b.setId(1L);
             return b;
@@ -108,10 +124,10 @@ class BookServiceTest {
 
     @Test
     void create_persistsAllFields() {
-        when(repository.save(any(Book.class))).thenAnswer(inv -> inv.getArgument(0));
+        saveAndFlushEchoes();
         service.create(request(ISBN, 1944, false));
         ArgumentCaptor<Book> captor = ArgumentCaptor.forClass(Book.class);
-        verify(repository).save(captor.capture());
+        verify(repository).saveAndFlush(captor.capture());
         Book saved = captor.getValue();
         assertThat(saved.getTitle()).isEqualTo("Ficciones");
         assertThat(saved.getAuthor()).isEqualTo("Jorge Luis Borges");
@@ -124,32 +140,39 @@ class BookServiceTest {
     void create_duplicateIsbn_throwsAndDoesNotSave() {
         when(repository.existsByIsbn(ISBN)).thenReturn(true);
         assertThatThrownBy(() -> service.create(request(ISBN, 1944, null)))
-                .isInstanceOf(DuplicateIsbnException.class);
+                .isInstanceOf(DuplicateIsbnException.class)
+                .hasMessage("A book with ISBN " + ISBN + " already exists");
         verify(repository, never()).save(any());
+        verify(repository, never()).saveAndFlush(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1450, 1944, 2030})
+    void create_passesYearThrough(int year) {
+        saveAndFlushEchoes();
+        assertThat(service.create(request(ISBN, year, null)).publicationYear()).isEqualTo(year);
+    }
+
+    @ParameterizedTest
+    @NullSource
+    void create_nullYear_isStoredAsNull(Integer year) {
+        saveAndFlushEchoes();
+        assertThat(service.create(request(ISBN, year, null)).publicationYear()).isNull();
     }
 
     @Test
-    void create_futureYear_throwsInvalid() {
-        int next = Year.now().getValue() + 1;
-        assertThatThrownBy(() -> service.create(request(ISBN, next, null)))
-                .isInstanceOf(InvalidBookException.class)
-                .hasMessageContaining("publicationYear");
-        verify(repository, never()).save(any());
+    void create_raceOnIsbnConstraint_isTranslatedToDuplicateIsbn() {
+        when(repository.saveAndFlush(any(Book.class))).thenThrow(dbViolation("PUBLIC.UK_BOOKS_ISBN_INDEX_3"));
+        assertThatThrownBy(() -> service.create(request(ISBN, 1944, null)))
+                .isInstanceOf(DuplicateIsbnException.class)
+                .hasMessage("A book with ISBN " + ISBN + " already exists");
     }
 
     @Test
-    void create_yearBelow1450_throwsInvalid() {
-        assertThatThrownBy(() -> service.create(request(ISBN, 1449, null)))
-                .isInstanceOf(InvalidBookException.class);
-    }
-
-    @Test
-    void create_currentYearAnd1450AndNull_areAccepted() {
-        when(repository.save(any(Book.class))).thenAnswer(inv -> inv.getArgument(0));
-        assertThat(service.create(request(ISBN, Year.now().getValue(), null)).publicationYear())
-                .isEqualTo(Year.now().getValue());
-        assertThat(service.create(request(ISBN, 1450, null)).publicationYear()).isEqualTo(1450);
-        assertThat(service.create(request(ISBN, null, null)).publicationYear()).isNull();
+    void create_otherConstraintViolation_isRethrownUnchanged() {
+        DataIntegrityViolationException other = dbViolation("PUBLIC.SOME_OTHER_CONSTRAINT");
+        when(repository.saveAndFlush(any(Book.class))).thenThrow(other);
+        assertThatThrownBy(() -> service.create(request(ISBN, 1944, null))).isSameAs(other);
     }
 
     // ---------- update ----------
@@ -160,6 +183,7 @@ class BookServiceTest {
         assertThatThrownBy(() -> service.update(99L, request(ISBN, 1944, null)))
                 .isInstanceOf(BookNotFoundException.class)
                 .hasMessage("No book found with id 99");
+        verify(repository, never()).saveAndFlush(any());
     }
 
     @Test
@@ -167,7 +191,8 @@ class BookServiceTest {
         when(repository.findById(1L)).thenReturn(Optional.of(book(1L, "1111111111111", true)));
         when(repository.existsByIsbnAndIdNot(ISBN, 1L)).thenReturn(true);
         assertThatThrownBy(() -> service.update(1L, request(ISBN, 1944, null)))
-                .isInstanceOf(DuplicateIsbnException.class);
+                .isInstanceOf(DuplicateIsbnException.class)
+                .hasMessage("A book with ISBN " + ISBN + " already exists");
         verify(repository, never()).saveAndFlush(any());
     }
 
@@ -176,13 +201,10 @@ class BookServiceTest {
         Book existing = book(1L, ISBN, true);
         when(repository.findById(1L)).thenReturn(Optional.of(existing));
         when(repository.existsByIsbnAndIdNot(ISBN, 1L)).thenReturn(false);
-        when(repository.saveAndFlush(any(Book.class))).thenAnswer(inv -> inv.getArgument(0));
+        saveAndFlushEchoes();
         BookRequest req = new BookRequest("Ficciones (2nd)", "Borges", ISBN, 1956, false);
         BookResponse r = service.update(1L, req);
-        assertThat(r.title()).isEqualTo("Ficciones (2nd)");
-        assertThat(r.author()).isEqualTo("Borges");
-        assertThat(r.publicationYear()).isEqualTo(1956);
-        assertThat(r.available()).isFalse();
+        assertThat(r).isEqualTo(new BookResponse(1L, "Ficciones (2nd)", "Borges", ISBN, 1956, false));
     }
 
     @Test
@@ -190,16 +212,17 @@ class BookServiceTest {
         Book existing = book(1L, ISBN, false);
         when(repository.findById(1L)).thenReturn(Optional.of(existing));
         when(repository.existsByIsbnAndIdNot(ISBN, 1L)).thenReturn(false);
-        when(repository.saveAndFlush(any(Book.class))).thenAnswer(inv -> inv.getArgument(0));
+        saveAndFlushEchoes();
         assertThat(service.update(1L, request(ISBN, 1944, null)).available()).isFalse();
     }
 
     @Test
-    void update_futureYear_throwsInvalid() {
-        when(repository.findById(1L)).thenReturn(Optional.of(book(1L, ISBN, true)));
-        assertThatThrownBy(() -> service.update(1L, request(ISBN, Year.now().getValue() + 1, null)))
-                .isInstanceOf(InvalidBookException.class);
-        verify(repository, never()).saveAndFlush(any());
+    void update_raceOnIsbnConstraint_isTranslatedToDuplicateIsbn() {
+        when(repository.findById(1L)).thenReturn(Optional.of(book(1L, "1111111111111", true)));
+        when(repository.saveAndFlush(any(Book.class))).thenThrow(dbViolation("PUBLIC.UK_BOOKS_ISBN_INDEX_3"));
+        assertThatThrownBy(() -> service.update(1L, request(ISBN, 1944, null)))
+                .isInstanceOf(DuplicateIsbnException.class)
+                .hasMessage("A book with ISBN " + ISBN + " already exists");
     }
 
     // ---------- delete ----------

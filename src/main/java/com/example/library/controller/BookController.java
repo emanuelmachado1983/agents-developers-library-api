@@ -4,6 +4,7 @@ import com.example.library.dto.BookRequest;
 import com.example.library.dto.BookResponse;
 import com.example.library.service.BookService;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Size;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -29,7 +30,9 @@ public class BookController {
     }
 
     @GetMapping
-    public List<BookResponse> list(@RequestParam(required = false) String author) {
+    public List<BookResponse> list(
+            @RequestParam(required = false)
+            @Size(max = 100, message = "author must be at most 100 characters") String author) {
         return bookService.findAll(author);
     }
 
